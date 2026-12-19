@@ -9,7 +9,7 @@ instances behind nginx.
     CONTROLLER_PORT=8081 docker compose up --build   # if host port 8080 is taken
     CONTROLLER_REPLICAS=3 docker compose up --build  # more controller instances
 
-The stack also runs MySQL (:3306), Redis (:6379), Prometheus (:9090) and Grafana (:3000).
+The stack also runs MySQL (:3306), Redis (:6379), Prometheus (:9090) and Grafana (:80, set `GRAFANA_PORT` to change it).
 `MYSQL_PORT` / `REDIS_PORT` change the first two host ports.
 
 Without Docker (Java 21+, Maven, and `pip install fastapi uvicorn httpx` for the simulator), using
@@ -47,7 +47,7 @@ docker compose up -d --build --wait       # controller, simulator, Prometheus, G
 curl -sS -XPOST localhost:8080/campaigns -H 'Content-Type: application/json' -d '{"targetVersion":"2.0.0","imageUrl":"http://img/2.0.0.bin","deviceFilter":{"currentVersion":"1.0.0"},"maxConcurrent":150,"failureThresholdPercent":20}' | jq '{id,status,total}'
 ```
 
-**3. Open the dashboard:** http://localhost:3000 (on macOS: `open http://localhost:3000`). It opens
+**3. Open the dashboard:** http://localhost (on macOS: `open http://localhost`). It opens
 on *Firmware campaign controller* and refreshes every 5 seconds. No login is needed to view it; log
 in as `admin` / `admin` to edit.
 

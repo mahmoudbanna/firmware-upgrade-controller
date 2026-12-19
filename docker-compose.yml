@@ -79,7 +79,7 @@ services:
     depends_on: [controller]
   grafana:
     image: grafana/grafana:13.4.0
-    ports: ["3000:3000"]
+    ports: ["${GRAFANA_PORT:-80}:3000"]
     environment:
       GF_AUTH_ANONYMOUS_ENABLED: "true"          # view dashboards without logging in
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer         # log in as admin/admin to edit
