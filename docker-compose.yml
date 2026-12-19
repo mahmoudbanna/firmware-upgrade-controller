@@ -1,0 +1,92 @@
+services:
+  # Load balancer: the single entry point for the API, the simulator and curl.
+  api:
+    image: nginx:1.29.8-alpine
+    ports: ["${CONTROLLER_PORT:-8080}:8080"]
+    volumes: ["./nginx/nginx.conf:/etc/nginx/nginx.conf:ro"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/actuator/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      controller:
+        condition: service_healthy
+  controller:
+    build: .
+    deploy:
+      replicas: ${CONTROLLER_REPLICAS:-2}
+    environment:
+      SIMULATOR_URL: http://simulator:9000
+      DATABASE_URL: jdbc:mysql://mysql:3306/fwc?rewriteBatchedStatements=true
+      DATABASE_USER: fwc
+      DATABASE_PASSWORD: fwc
+      REDIS_HOST: redis
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8080 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+  # Durable store: the source of truth.
+  mysql:
+    image: mysql:8.4.13
+    ports: ["${MYSQL_PORT:-3306}:3306"]
+    environment:
+      MYSQL_DATABASE: fwc
+      MYSQL_USER: fwc
+      MYSQL_PASSWORD: fwc
+      MYSQL_ROOT_PASSWORD: root
+    volumes: ["mysql-data:/var/lib/mysql"]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-ufwc", "-pfwc"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+  # Live state and lock shared by the controller replicas. No volume: rebuilt from MySQL if lost.
+  redis:
+    image: redis:8.12.2
+    ports: ["${REDIS_PORT:-6379}:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  simulator:
+    build: ./simulator
+    ports: ["9000:9000"]
+    environment:
+      CONTROLLER_URL: http://api:8080
+      DEVICE_COUNT: 1000
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9000/devices?version=none')"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      api:
+        condition: service_healthy
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    ports: ["9090:9090"]
+    volumes: ["./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    depends_on: [controller]
+  grafana:
+    image: grafana/grafana:13.4.0
+    ports: ["3000:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"          # view dashboards without logging in
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer         # log in as admin/admin to edit
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/fwc.json
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+    depends_on: [prometheus]
+volumes:
+  mysql-data:

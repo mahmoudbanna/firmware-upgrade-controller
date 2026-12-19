@@ -1,0 +1,20 @@
+stateDiagram-v2
+    direction LR
+    [*] --> PENDING
+    PENDING --> NOTIFIED: slot free, nudge sent
+    PENDING --> SUCCEEDED: inform on target version
+    NOTIFIED --> PENDING: nudge timeout (retry with backoff), pause or halt
+    NOTIFIED --> UNREACHABLE: 3 nudges unanswered
+    NOTIFIED --> DOWNLOAD_SENT: device informs, Download returned
+    NOTIFIED --> SUCCEEDED: inform on target version
+    DOWNLOAD_SENT --> UPGRADING: ACCEPTED, or ack timeout
+    DOWNLOAD_SENT --> SUCCEEDED: target version or TransferComplete 0
+    DOWNLOAD_SENT --> FAILED: REJECTED, fault code, or BOOT on old version
+    UPGRADING --> SUCCEEDED: target version or TransferComplete 0
+    UPGRADING --> FAILED: fault code, or BOOT on old version
+    UPGRADING --> TIMED_OUT: no evidence before upgrade timeout
+    TIMED_OUT --> SUCCEEDED: late success evidence
+    TIMED_OUT --> FAILED: late TransferComplete with fault code or wrong version
+    UNREACHABLE --> SUCCEEDED: later on target version
+    SUCCEEDED --> [*]
+    FAILED --> [*]

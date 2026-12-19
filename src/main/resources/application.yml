@@ -1,0 +1,36 @@
+server:
+  port: 8080
+
+spring:
+  datasource:
+    url: ${DATABASE_URL:jdbc:mysql://localhost:3306/fwc?rewriteBatchedStatements=true}
+    username: ${DATABASE_USER:fwc}
+    password: ${DATABASE_PASSWORD:fwc}
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: update      # creates missing tables, keeps data; use Flyway/Liquibase for real migrations
+    properties:
+      hibernate:
+        jdbc.batch_size: 100  # campaign creation inserts one row per device
+        order_inserts: true
+
+fwc:
+  simulator-url: ${SIMULATOR_URL:http://localhost:9000}
+  tick-interval: PT1S       # ISO-8601: @Scheduled on Spring 6.1 rejects "1s"
+  nudge-timeout: 30s        # simulator answers a nudge within 3s
+  max-nudge-attempts: 3
+  retry-backoff: 30s        # multiplied by the attempt number
+  ack-timeout: 30s
+  upgrade-timeout: 10m      # download 20s + reboot 240s, and longer than one 300s periodic inform
+  min-sample-size: 100       # early outcomes skew to fast failures (rejects); keep >= half a wave
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics,prometheus

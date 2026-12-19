@@ -1,0 +1,26 @@
+flowchart LR
+    sim["Device simulator :9000<br/>1000 devices"]
+    op["Operator / curl"]
+    api["nginx (api) :8080<br/>load balancer"]
+
+    subgraph replicas["Controller replicas (CONTROLLER_REPLICAS, default 2)"]
+        c1["controller 1<br/>REST API · CampaignEngine<br/>Scheduler (1s) · SimulatorClient"]
+        c2["controller 2<br/>same code"]
+    end
+
+    mysql[("MySQL :3306<br/>source of truth")]
+    redis[("Redis :6379<br/>live state, counts, lock")]
+
+    subgraph monitoring["Monitoring"]
+        prom["Prometheus :9090"]
+        graf["Grafana :3000<br/>dashboard"]
+    end
+
+    sim -- "inform, command-response" --> api
+    op -- "campaign API" --> api
+    api -- "round robin" --> replicas
+    replicas -- "1: write state" --> mysql
+    replicas -- "2: update live state, lock" --> redis
+    replicas -. "metrics, scraped from each replica" .-> prom
+    prom -- "dashboard queries" --> graf
+    replicas -. "nudge, device list" .-> sim
