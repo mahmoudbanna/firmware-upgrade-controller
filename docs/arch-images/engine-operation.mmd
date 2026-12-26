@@ -1,19 +1,19 @@
 sequenceDiagram
-    participant R as Controller replica
-    participant L as Redis lock
-    participant S as Redis live state
-    participant M as MySQL
-    R->>L: SET fwc:lock NX (30s lease)
-    R->>S: clean? (fwc:loaded set, fwc:dirty not set)
-    opt not clean: a replica died midway, or Redis lost its data
-        R->>M: read all campaigns and devices
-        R->>S: rebuild
-    end
-    R->>S: set fwc:dirty
-    loop each state change
-        R->>M: save (transaction)
-        R->>S: update device, state counts
-    end
-    R->>S: clear fwc:dirty
-    R->>L: release (only if still the holder)
-    Note over R: nudges are sent after the lock is released
+    participant D as Device or operator
+    participant A as Any API instance
+    participant DB as MySQL
+    participant S as Scheduler
+    participant K as Kafka
+    participant P as Pinot / live stream
+
+    D->>A: request
+    A->>DB: BEGIN, lock only the rows of this device or campaign
+    Note over A,DB: other devices and campaigns<br/>go on in parallel
+    A->>DB: new state, version, claim + event in the outbox
+    A->>DB: COMMIT
+    A-->>D: response
+    S->>DB: read outbox (every 200 ms, one relay at a time)
+    S->>K: publish
+    K-->>S: acknowledged
+    S->>DB: delete the sent rows
+    K->>P: event

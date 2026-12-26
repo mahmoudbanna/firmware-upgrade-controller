@@ -1,0 +1,59 @@
+{
+  "schemaName": "device_events",
+  "enableColumnBasedNullHandling": false,
+  "dimensionFieldSpecs": [
+    {
+      "name": "eventId",
+      "dataType": "STRING"
+    },
+    {
+      "name": "campaignId",
+      "dataType": "STRING"
+    },
+    {
+      "name": "deviceId",
+      "dataType": "STRING"
+    },
+    {
+      "name": "fromState",
+      "dataType": "STRING"
+    },
+    {
+      "name": "toState",
+      "dataType": "STRING"
+    },
+    {
+      "name": "reason",
+      "dataType": "STRING"
+    },
+    {
+      "name": "targetVersion",
+      "dataType": "STRING"
+    }
+  ],
+  "metricFieldSpecs": [
+    {
+      "name": "durationMs",
+      "dataType": "LONG"
+    },
+    {
+      "name": "attempts",
+      "dataType": "INT"
+    },
+    {
+      "name": "faultCode",
+      "dataType": "INT"
+    }
+  ],
+  "dateTimeFieldSpecs": [
+    {
+      "name": "ts",
+      "dataType": "LONG",
+      "format": "1:MILLISECONDS:EPOCH",
+      "granularity": "1:MILLISECONDS"
+    }
+  ],
+  "primaryKeyColumns": [
+    "eventId"
+  ]
+}

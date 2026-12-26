@@ -1,0 +1,63 @@
+{
+  "schemaName": "campaign_events",
+  "enableColumnBasedNullHandling": false,
+  "dimensionFieldSpecs": [
+    {
+      "name": "eventId",
+      "dataType": "STRING"
+    },
+    {
+      "name": "type",
+      "dataType": "STRING"
+    },
+    {
+      "name": "campaignId",
+      "dataType": "STRING"
+    },
+    {
+      "name": "status",
+      "dataType": "STRING"
+    },
+    {
+      "name": "previousStatus",
+      "dataType": "STRING"
+    },
+    {
+      "name": "targetVersion",
+      "dataType": "STRING"
+    },
+    {
+      "name": "currentVersion",
+      "dataType": "STRING"
+    },
+    {
+      "name": "imageUrl",
+      "dataType": "STRING"
+    }
+  ],
+  "metricFieldSpecs": [
+    {
+      "name": "maxConcurrent",
+      "dataType": "INT"
+    },
+    {
+      "name": "totalDevices",
+      "dataType": "INT"
+    },
+    {
+      "name": "failureThresholdPercent",
+      "dataType": "DOUBLE"
+    }
+  ],
+  "dateTimeFieldSpecs": [
+    {
+      "name": "ts",
+      "dataType": "LONG",
+      "format": "1:MILLISECONDS:EPOCH",
+      "granularity": "1:MILLISECONDS"
+    }
+  ],
+  "primaryKeyColumns": [
+    "eventId"
+  ]
+}

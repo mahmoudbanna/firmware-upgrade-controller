@@ -2,7 +2,7 @@
 #   docker compose -p fwc-manual -f docker-compose.yml -f docker-compose.manual.yml up -d --build
 # The simulator only serves the device list and accepts nudges; its callbacks go nowhere.
 services:
-  controller:
+  scheduler:
     environment:
       FWC_NUDGETIMEOUT: 10m     # time to answer a nudge by hand
   simulator:

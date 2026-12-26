@@ -1,25 +1,37 @@
 # Firmware upgrade campaign controller
 
-Spring Boot 3, Java 21, Maven, Spring Data JPA (Hibernate) on MySQL, Redis. Runs as several
-instances behind nginx.
+Upgrades device firmware in campaigns, with live status for every campaign, device and version.
+Spring Boot 3 and Java 21, MySQL, Kafka, Apache Pinot, React, Prometheus and Grafana.
 
 ## Run
 
-    docker compose up --build          # API :8080 (nginx -> 2 controllers), simulator :9000, 1000 devices
-    CONTROLLER_PORT=8081 docker compose up --build   # if host port 8080 is taken
-    CONTROLLER_REPLICAS=3 docker compose up --build  # more controller instances
+    docker compose up -d --build --wait
 
-The stack also runs MySQL (:3306), Redis (:6379), Prometheus (:9090) and Grafana (:80, set `GRAFANA_PORT` to change it).
-`MYSQL_PORT` / `REDIS_PORT` change the first two host ports.
+| What | Where | Change the port with |
+|---|---|---|
+| Web UI: create, watch, pause and resume campaigns | http://localhost:3000 | `FRONTEND_PORT` |
+| API (nginx in front of the API instances) | http://localhost:8080 | `CONTROLLER_PORT` |
+| Grafana, system dashboard | http://localhost | `GRAFANA_PORT` |
+| Pinot query console | http://localhost:9001 | `PINOT_PORT` |
+| Prometheus | http://localhost:9090 | `PROMETHEUS_PORT` |
+| Device simulator, 1000 devices | http://localhost:9000 | `SIMULATOR_PORT` |
+| MySQL, Kafka, Pinot SQL | 3306, 9094, 8099 | `MYSQL_PORT`, `KAFKA_PORT`, `PINOT_BROKER_PORT` |
 
-Without Docker (Java 21+, Maven, and `pip install fastapi uvicorn httpx` for the simulator), using
-MySQL and Redis from compose, in two terminals:
+    CONTROLLER_REPLICAS=4 SCHEDULER_REPLICAS=2 docker compose up -d --build --wait   # more instances
 
-    docker compose up -d --wait mysql redis
+The whole stack needs about 3.5 GB of memory in the Docker VM. Upgrading from a version without
+Kafka: the database is migrated at startup, and campaigns that are still running continue.
+
+Application without Docker (Java 21+, Maven, and `pip install fastapi uvicorn httpx` for the
+simulator), in two terminals. One process then runs both roles, API and scheduler. Pinot reaches
+Kafka inside Docker, so analytics work too:
+
+    docker compose up -d --wait mysql kafka pinot
     mvn package && java -jar target/app.jar
     cd simulator && CONTROLLER_URL=http://localhost:8080 uvicorn fw_simulator:app --port 9000
+    cd frontend && npm install && npm run dev      # optional: UI on :5173
 
-Create and follow a campaign:
+Create and follow a campaign from the command line:
 
     curl -XPOST localhost:8080/campaigns -H 'Content-Type: application/json' -d '{"targetVersion":"2.0.0",
       "imageUrl":"http://img/2.0.0.bin","deviceFilter":{"currentVersion":"1.0.0"},
@@ -29,16 +41,38 @@ Create and follow a campaign:
 
 Tuning parameters are in `src/main/resources/application.yml`.
 
-## Watch a campaign on the dashboard
+## API
 
-`docker compose up` also starts Prometheus and Grafana, with a dashboard that is loaded automatically.
+The first five are what operators and devices already used; paths, bodies and responses are
+unchanged. The rest are new and read-only. Lists take `page` and `size`.
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /campaigns` | create and start a campaign |
+| `GET /campaigns/{id}` | status, devices per state, failure rate and reasons |
+| `POST /campaigns/{id}/pause`, `/resume` | control it |
+| `POST /devices/{id}/inform` | device callback; the answer may carry a Download |
+| `POST /devices/{id}/command-response` | device callback |
+| `GET /campaigns?status=` | all campaigns with progress |
+| `GET /campaigns/{id}/summary` | one entry of that list |
+| `GET /campaigns/{id}/devices?state=&search=` | devices of a campaign |
+| `GET /devices?version=&search=` | every known device and its version |
+| `GET /devices/{id}` | one device: version history and campaigns |
+| `GET /versions` | devices per firmware version |
+| `GET /analytics/overview?minutes=` | outcomes and version changes over time (Pinot) |
+| `GET /analytics/campaigns/{id}` | timeline and time spent per state (Pinot) |
+| `GET /stream` | server-sent events: changes as they happen |
+
+## Watch a campaign in Grafana
+
+The UI shows campaigns and devices. The Grafana dashboard also shows the health of the system itself.
 
 **1. Start the stack.** `--wait` returns once every service is ready. Add `-v` to `down` first
 if you want to start from an empty database (otherwise earlier campaigns are counted too).
 
 ```bash
 docker compose down -v                    # optional: clean start
-docker compose up -d --build --wait       # controller, simulator, Prometheus, Grafana
+docker compose up -d --build --wait
 ```
 
 **2. Start a campaign** so there is something to watch (1000 devices, about 10 minutes).
@@ -58,6 +92,9 @@ in as `admin` / `admin` to edit.
 | Top tiles | Devices tracked, in flight (≤ `maxConcurrent`), succeeded, failed or timed out, unreachable, failure rate |
 | Devices by state | Stacked over time: `PENDING` drains into `SUCCEEDED` / `FAILED` |
 | Devices by state now | Current count per state |
+| Campaigns | Status and devices per state of the 20 newest campaigns; the *Campaign* menu at the top picks one to chart |
+| Devices per firmware version | The rollout, across the whole fleet |
+| System | API and scheduler instances, Pinot, events waiting for Kafka, consumer lag, tick and callback times, memory, database connections |
 | Request tiles | Requests sent and received since the controller started, errors, error % over 5 minutes |
 | Inbound requests by endpoint / status code | Requests per second from devices and API clients |
 | Outbound requests by endpoint and status | Nudges (`connection-request`) and device-list calls per second |
@@ -82,9 +119,8 @@ docker compose down -v     # also deletes it
 
 Other URLs: Prometheus at http://localhost:9090 (scrapes the controller every 5s, see
 `monitoring/prometheus.yml`), raw metrics at http://localhost:8080/actuator/prometheus
-(through nginx, so each request shows one replica's counters). If port
-8080 is taken, start with `CONTROLLER_PORT=8081` and use 8081 in the commands above; Grafana and
-Prometheus ports do not change.
+(through nginx, so each request shows one API instance's counters). If port 8080 is taken, start
+with `CONTROLLER_PORT=8081` and use 8081 in the commands above.
 
 ## Manual test: full cycle
 
@@ -199,36 +235,77 @@ campaign never halts. Use the normal stack to test halting.
 
 ## Architecture
 
-![System architecture: nginx, controller replicas, MySQL, Redis, simulator, monitoring](docs/arch-images/system-architecture.png)
+![System architecture: UI, nginx, API instances, schedulers, MySQL, Kafka, Pinot, monitoring](docs/arch-images/system-architecture.png)
 
-Every engine operation, on any replica, runs the same way:
+One program runs in two roles (`API_ENABLED`, `SCHEDULER_ENABLED`):
 
-![One engine operation: lock, reload check, MySQL then Redis writes, release](docs/arch-images/engine-operation.png)
+- **API instances** answer operators and devices. They keep nothing in memory, so any number can run.
+- **Schedulers** run the campaigns: dispatch devices, apply timeouts, relay events to Kafka. One is
+  enough; with more, campaigns are spread over them and another takes over if one dies.
+
+How a campaign starts:
+
+1. `POST /campaigns` saves the campaign, claims its devices and stores a "created" event, in one
+   MySQL transaction.
+2. The relay publishes the event to the Kafka topic `fwc.campaigns`.
+3. The scheduler receives it, **reads the campaign from MySQL**, checks which of its devices are
+   available, and dispatches up to `maxConcurrent` of them at once. A 1-second timer does the same
+   for every unfinished campaign, to refill free slots and apply timeouts.
+
+![One operation: lock rows, write state and event, commit, relay to Kafka](docs/arch-images/engine-operation.png)
 
 The diagrams are in `docs/arch-images/`: PNG and SVG, plus the Mermaid source (`.mmd`) to edit
 them. After editing a source, export the PNG and SVG again with any Mermaid renderer.
 
-Code layout: `web` (REST controllers, scheduler, simulator client), `core` (engine, rules,
-interfaces; no Spring), `persistence` (JPA store for MySQL), `redis` (live state and lock).
+**What is where**
 
-`core` has no Spring dependency. It defines three interfaces, each with an in-memory version used
-by the unit tests:
+- **MySQL is the source of truth**: campaigns, device states, versions and the outbox. Everything
+  that decides something reads it. Flyway creates and migrates the tables (`db/migration`).
+- **Kafka carries what happened**: `fwc.campaigns` (created, status changed), `fwc.device-events`
+  (every state change) and `fwc.device-versions`. Consumers: scheduler, Pinot, live stream.
+- **Pinot answers questions about the history**: rates over time, time per state, version changes.
+  It ingests the topics by itself into `device_events`, `campaign_events` and `device_versions`
+  (`resources/pinot`). Events are kept 90 days. If it is down, only the charts are.
 
-- **`CampaignStore`: MySQL, the source of truth.** `persistence` implements it with Hibernate
-  entities (`campaigns`, `device_upgrades` tables, one column per field) in the `mysql-data` volume.
-  Tables are created by `ddl-auto: update`; a production setup would use Flyway or Liquibase. To
-  start clean, run `docker compose down -v`.
-- **`LiveState`: Redis, what the engine reads.** Shared by all replicas: a hash per campaign's
-  devices, plus a count per state, so status checks and metrics never load every device.
-- **`EngineLock`: a Redis lock** (`SET NX` with a 30s lease, released only by its holder). Every
-  engine operation runs under it, so only one operation changes state at a time across all
-  replicas. That is what keeps duplicate callbacks on different replicas from racing and keeps
-  `maxConcurrent` exact while every replica runs the scheduler.
+**One update per device, many at once**
 
-Each change is written to MySQL first, then Redis, and no device network call runs under the lock.
-A `fwc:dirty` marker is set while an operation writes; if a replica dies between the two writes, or
-Redis loses its data (it has no volume), the next operation finds the marker or the missing
-`fwc:loaded` key and rebuilds Redis from MySQL.
+- A device has one claim (`devices.active_campaign_id`). A campaign takes the free devices when it
+  is created and releases each one when it is done with it. Campaigns run in parallel and can
+  never hold the same device.
+- Each operation locks only the rows of its device or campaign, so callbacks from different
+  devices are handled in parallel on all instances. Duplicates of one callback wait for each other.
+- Only a tick puts devices in flight, and a campaign is ticked by one scheduler at a time (row
+  lock), so `maxConcurrent` is exact.
+
+**Events are never lost.** They are stored in the same transaction as the change (outbox) and
+deleted only after Kafka has acknowledged them. While Kafka is down, upgrades continue and events
+wait. An event can be delivered twice; Pinot drops repeats by event ID.
+
+**Device versions.** Every inform updates the device's version and last-seen time; each change adds
+a row to its history. Devices that never informed come from the simulator's device list. The
+previous version reported again within a minute of a change is treated as a delayed duplicate,
+unless the event is `BOOT`.
+
+Code layout: `core` (engine and rules; no Spring), `persistence` (SQL), `messaging` (topics, outbox
+relay), `scheduler` (ticks, inventory, metrics), `analytics` (Pinot), `simulator` (device client),
+`web` (REST, live stream), `frontend/` (UI).
+
+## Logs
+
+`docker compose logs -f controller scheduler`. Each line names the role and instance, followed by
+the event and `key=value` fields, so one campaign or device can be followed with `grep`:
+
+    docker compose logs controller scheduler | grep device=GW-BDD640FB0667
+
+| Process | Logged |
+|---|---|
+| API | campaign created, operator requests with status and time, rejected requests, live clients |
+| Device callbacks | every state change with reason and time in the previous state; every version change |
+| Scheduler | campaign events received, dispatches with slots used, timeouts, status changes, halts |
+| Kafka relay | each campaign event published, device events as a total every 10 s, outage and recovery |
+| Pinot, inventory | tables created, down and up again, devices registered |
+
+`LOG_LEVEL=DEBUG` adds a line for every device callback and read request.
 
 ## State machine
 
@@ -262,16 +339,20 @@ Redis loses its data (it has no volume), the next operation finds the marker or 
 - **Failure rate:** `(FAILED + TIMED_OUT) / (SUCCEEDED + FAILED + TIMED_OUT)`. UNREACHABLE devices
   never got the image, so they are excluded.
 - **Halt:** stops new dispatches; upgrades already started finish. Resume counts only new outcomes.
-- **Restart:** state and timers are in MySQL. With several replicas, nginx sends requests to the
-  others while one restarts. A callback lost by a replica that dies mid-request is not retried (the
-  simulator does not retry, and nginx does not re-send POSTs); the next periodic inform recovers
-  successes.
-- **Several instances, one writer at a time:** a single global Redis lock keeps the engine's rules
-  simple and exact. The cost is that operations do not run in parallel: replicas add availability,
-  not write throughput. See `SCALING.md` for partitioning beyond that.
-- **Persistence:** each state change is its own MySQL transaction (a merge: SELECT then UPDATE),
-  followed by a few pipelined Redis writes. Creating a campaign inserts all its devices in one
-  batched transaction. Reads come from Redis; MySQL is read only to rebuild it.
+- **Restart:** state and timers are in MySQL. nginx sends requests to the other API instances while
+  one restarts. A callback lost by an instance that dies mid-request is not retried (the simulator
+  does not retry, and nginx does not re-send POSTs); the next periodic inform recovers successes.
+- **Halting is checked twice:** right after each failure, and before every dispatch. Completion is
+  noticed by the next tick, up to a second after the last device.
+- **Overlapping campaigns:** a device goes to the campaign that claims it first. A later campaign
+  leaves it out and does not pick it up when it becomes free; create another campaign for those.
+  A paused or halted campaign keeps its pending devices claimed.
+- **Plain SQL instead of JPA:** the engine depends on exactly which rows are locked and on reading
+  them after the lock is granted, which a persistence context hides.
+- **Redis is gone:** it held a copy of the state and one global lock, which made every instance wait
+  for every other. Row locks replace both.
+- **Single-node Kafka and Pinot** in `docker-compose.yml`, sized for a laptop. For production,
+  replicate both and set `fwc.kafka.replication-factor` and `fwc.pinot.replication`.
 - **Not included:** authentication and TLS on any endpoint.
 
 ## Metrics (`/actuator/prometheus`)
@@ -281,12 +362,18 @@ See *Watch a campaign on the dashboard* for Grafana and Prometheus. The dashboar
 Prometheus and Grafana keep no data between `down` and `up`, and request counters restart from zero
 with the replica that counts them.
 
-Prometheus scrapes every replica separately (Docker DNS, `monitoring/prometheus.yml`). Request
-counters are per replica, so the dashboard sums them. `fwc_devices` comes from the shared Redis
-state, so every replica reports the same values and the dashboard takes the max.
+Prometheus scrapes every instance separately (Docker DNS, `monitoring/prometheus.yml`) and labels it
+with its `role`. Request counters are per instance, so the dashboard sums them. The fleet gauges are
+read from MySQL by the schedulers, so each reports the same values and the dashboard takes the max.
 
-Metric names:
-
-- `http_server_requests_seconds_count` by uri, status, outcome (inbound)
-- `fwc_outbound_requests_total` by endpoint, status, outcome
-- `fwc_devices` by state
+| Metric | Meaning |
+|---|---|
+| `fwc_devices{state}` | devices per state, all campaigns |
+| `fwc_campaign_devices{campaign,target,state}`, `fwc_campaign_status{...,status}` | the 20 newest campaigns |
+| `fwc_device_versions{version}` | devices per firmware version |
+| `fwc_outbox_pending`, `fwc_outbox_oldest_ms`, `fwc_outbox_published_total{topic}`, `fwc_outbox_errors_total` | events on their way to Kafka |
+| `fwc_tick_seconds`, `fwc_tick_errors_total` | scheduling one campaign once |
+| `fwc_pinot_up`, `fwc_pinot_rows{table}` | Pinot |
+| `kafka_consumer_fetch_manager_records_lag` | events not read yet |
+| `fwc_outbound_requests_total{endpoint,status,outcome}` | nudges and device-list calls |
+| `http_server_requests_seconds` by uri, status, outcome | requests received |

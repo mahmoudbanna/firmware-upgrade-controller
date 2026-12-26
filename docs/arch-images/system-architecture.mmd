@@ -1,26 +1,35 @@
 flowchart LR
-    sim["Device simulator :9000<br/>1000 devices"]
-    op["Operator / curl"]
-    api["nginx (api) :8080<br/>load balancer"]
+    op["Operator<br/>browser / curl"]
+    sim["Devices<br/>(simulator :9000)"]
+    ui["Web UI :3000"]
+    lb["nginx (api) :8080<br/>load balancer"]
 
-    subgraph replicas["Controller replicas (CONTROLLER_REPLICAS, default 2)"]
-        c1["controller 1<br/>REST API · CampaignEngine<br/>Scheduler (1s) · SimulatorClient"]
-        c2["controller 2<br/>same code"]
+    subgraph apis["API instances (CONTROLLER_REPLICAS, default 2)"]
+        a1["controller 1<br/>campaign API · device callbacks<br/>live stream"]
+        a2["controller 2"]
+    end
+    subgraph scheds["Schedulers (SCHEDULER_REPLICAS, default 1)"]
+        s1["scheduler<br/>campaign ticks · timeouts<br/>outbox relay"]
     end
 
-    mysql[("MySQL :3306<br/>source of truth")]
-    redis[("Redis :6379<br/>live state, counts, lock")]
+    mysql[("MySQL<br/>campaigns, device states,<br/>versions, outbox")]
+    kafka[["Kafka<br/>fwc.campaigns<br/>fwc.device-events<br/>fwc.device-versions"]]
+    pinot[("Apache Pinot<br/>real-time analytics")]
+    prom["Prometheus"]
+    graf["Grafana :80"]
 
-    subgraph monitoring["Monitoring"]
-        prom["Prometheus :9090"]
-        graf["Grafana :3000<br/>dashboard"]
-    end
-
-    sim -- "inform, command-response" --> api
-    op -- "campaign API" --> api
-    api -- "round robin" --> replicas
-    replicas -- "1: write state" --> mysql
-    replicas -- "2: update live state, lock" --> redis
-    replicas -. "metrics, scraped from each replica" .-> prom
-    prom -- "dashboard queries" --> graf
-    replicas -. "nudge, device list" .-> sim
+    op --> ui --> lb
+    op -- "same API" --> lb
+    sim -- "inform, command-response" --> lb
+    lb --> apis
+    apis -- "state + event,<br/>one transaction" --> mysql
+    scheds -- "read campaigns,<br/>dispatch devices" --> mysql
+    scheds -- "relay outbox" --> kafka
+    kafka -- "new campaign: tick now" --> scheds
+    kafka -- "live changes" --> apis
+    kafka -- "ingest" --> pinot
+    apis -- "analytics queries" --> pinot
+    scheds -- "nudge" --> sim
+    apis -. metrics .-> prom
+    scheds -. metrics .-> prom
+    prom --> graf

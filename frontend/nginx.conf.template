@@ -1,0 +1,39 @@
+# Serves the UI and proxies /api to the load balancer, so the browser needs one origin only.
+# ${GRAFANA_PORT} is filled in from the environment at container start.
+server {
+    listen 80;
+    root /usr/share/nginx/html;
+    access_log off;
+    resolver 127.0.0.11 valid=5s ipv6=off;
+    set $api http://api:8080;
+
+    location = /config.json {
+        default_type application/json;
+        add_header Cache-Control no-store;
+        return 200 '{"grafanaPort":"${GRAFANA_PORT}"}';
+    }
+
+    location = /api/stream {
+        rewrite ^/api(/.*)$ $1 break;
+        proxy_pass $api;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_read_timeout 1h;
+    }
+
+    location /api/ {
+        rewrite ^/api(/.*)$ $1 break;
+        proxy_pass $api;
+        proxy_set_header Host $host;
+    }
+
+    location /assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable";
+    }
+
+    location / {
+        add_header Cache-Control no-cache;
+        try_files $uri /index.html;
+    }
+}

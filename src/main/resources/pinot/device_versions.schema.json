@@ -1,0 +1,38 @@
+{
+  "schemaName": "device_versions",
+  "enableColumnBasedNullHandling": false,
+  "dimensionFieldSpecs": [
+    {
+      "name": "eventId",
+      "dataType": "STRING"
+    },
+    {
+      "name": "deviceId",
+      "dataType": "STRING"
+    },
+    {
+      "name": "firmwareVersion",
+      "dataType": "STRING"
+    },
+    {
+      "name": "previousVersion",
+      "dataType": "STRING"
+    },
+    {
+      "name": "source",
+      "dataType": "STRING"
+    }
+  ],
+  "metricFieldSpecs": [],
+  "dateTimeFieldSpecs": [
+    {
+      "name": "ts",
+      "dataType": "LONG",
+      "format": "1:MILLISECONDS:EPOCH",
+      "granularity": "1:MILLISECONDS"
+    }
+  ],
+  "primaryKeyColumns": [
+    "deviceId"
+  ]
+}

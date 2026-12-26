@@ -1,0 +1,45 @@
+{
+  "tableName": "device_events",
+  "tableType": "REALTIME",
+  "segmentsConfig": {
+    "timeColumnName": "ts",
+    "replication": "${REPLICATION}",
+    "retentionTimeUnit": "DAYS",
+    "retentionTimeValue": "90"
+  },
+  "tenants": {},
+  "tableIndexConfig": {
+    "loadMode": "MMAP",
+    "invertedIndexColumns": [
+      "campaignId",
+      "toState"
+    ]
+  },
+  "routing": {
+    "instanceSelectorType": "strictReplicaGroup"
+  },
+  "ingestionConfig": {
+    "streamIngestionConfig": {
+      "streamConfigMaps": [
+        {
+          "streamType": "kafka",
+          "stream.kafka.topic.name": "fwc.device-events",
+          "stream.kafka.broker.list": "${KAFKA_SERVERS}",
+          "stream.kafka.consumer.type": "lowlevel",
+          "stream.kafka.consumer.factory.class.name": "org.apache.pinot.plugin.stream.kafka30.KafkaConsumerFactory",
+          "stream.kafka.decoder.class.name": "org.apache.pinot.plugin.inputformat.json.JSONMessageDecoder",
+          "stream.kafka.consumer.prop.auto.offset.reset": "smallest",
+          "realtime.segment.flush.threshold.rows": "200000",
+          "realtime.segment.flush.threshold.time": "24h"
+        }
+      ]
+    }
+  },
+  "metadata": {},
+  "dedupConfig": {
+    "dedupEnabled": true,
+    "hashFunction": "NONE",
+    "dedupTimeColumn": "ts",
+    "metadataTTL": 86400000
+  }
+}

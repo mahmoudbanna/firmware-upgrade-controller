@@ -2,196 +2,246 @@ package com.example.fwc.core;
 
 import static com.example.fwc.core.DeviceState.*;
 
+import com.example.fwc.core.CampaignStore.StoredDevice;
+import com.example.fwc.core.Event.*;
 import com.example.fwc.core.Model.*;
 import java.time.Clock;
 import java.util.*;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
- * The state machine and scheduler. Every public method runs under the {@link EngineLock}, so only
- * one operation changes state at a time, even across controller instances; duplicate or concurrent
- * callbacks cannot race. No network I/O to devices happens here.
- *
- * <p>State lives in two places: the {@link CampaignStore} (durable, the source of truth) and the
- * {@link LiveState} (what the engine reads). Every change is written to the store first.
+ * The state machine and scheduling rules. Safe to run in any number of instances at once: every
+ * operation is one {@link CampaignStore} transaction that locks only the rows it changes.
+ * <ul>
+ *   <li>Device callbacks lock that device's rows, so callbacks from different devices run in
+ *       parallel and duplicates of one callback run one after the other.</li>
+ *   <li>{@link #tick(String)}, pause and resume lock the campaign, so campaigns are scheduled in
+ *       parallel but one campaign by one instance at a time. Only a tick adds devices in flight,
+ *       which keeps {@code maxConcurrent} exact.</li>
+ * </ul>
+ * No network I/O to devices happens here.
  */
 public class CampaignEngine {
+    private static final Logger log = LoggerFactory.getLogger(CampaignEngine.class);
+    /** Most devices moved by one tick of a campaign, to keep transactions short. */
+    private static final int BATCH = 500;
+    /** Informs can arrive late and twice: the previous version, reported this soon after a change, is stale. */
+    private static final long STALE_VERSION_MS = 60_000;
+
     private final CampaignStore store;
-    private final LiveState state;
-    private final EngineLock lock;
     private final Settings settings;
     private final Clock clock;
 
-    /** Single instance: state in this JVM. */
     public CampaignEngine(CampaignStore store, Settings settings, Clock clock) {
-        this(store, new InMemoryLiveState(), new LocalLock(), settings, clock);
-    }
-
-    /**
-     * Shared state: with a shared {@code state} and {@code lock} (Redis), several instances can run
-     * the same campaigns.
-     */
-    public CampaignEngine(CampaignStore store, LiveState state, EngineLock lock, Settings settings, Clock clock) {
         this.store = store;
-        this.state = state;
-        this.lock = lock;
         this.settings = settings;
         this.clock = clock;
     }
 
     /**
-     * Starts a RUNNING campaign over {@code eligibleIds}. Devices that are still pending or in flight
-     * in another unfinished campaign are left out, so no device runs two upgrades at once.
+     * Starts a RUNNING campaign over {@code eligibleIds} and publishes it. Devices claimed by another
+     * unfinished campaign are left out, so no device runs two upgrades at once.
      *
      * @param eligibleIds devices matching the request's filter; duplicates are ignored
      * @throws IllegalArgumentException if no device is left
      */
     public CampaignView create(CampaignRequest request, List<String> eligibleIds) {
-        return write(() -> {
-            var busy = state.campaigns().stream()
-                    .filter(c -> c.status() != CampaignStatus.COMPLETED)
-                    .flatMap(c -> state.devices(c.id()).stream())
-                    .filter(d -> !d.state().terminal())
-                    .map(DeviceUpgrade::deviceId)
-                    .collect(Collectors.toSet());
+        // Sorted: concurrent creates claim devices in the same order.
+        var ids = new TreeSet<>(eligibleIds);
+        register(ids.stream().collect(Collectors.toMap(id -> id, id -> request.deviceFilter().currentVersion())),
+                "CAMPAIGN");
+        var view = store.transaction(() -> {
             long now = clock.millis();
-            var targets = eligibleIds.stream().distinct().filter(id -> !busy.contains(id))
-                    .map(id -> new DeviceUpgrade(id, PENDING, null, 0, now, 0, null, null))
+            String id = UUID.randomUUID().toString();
+            var targets = store.claim(id, ids).stream()
+                    .map(device -> new DeviceUpgrade(device, PENDING, null, 0, now, 0, null, null))
                     .toList();
             if (targets.isEmpty()) throw new IllegalArgumentException("No eligible devices");
 
-            var campaign = new Campaign(UUID.randomUUID().toString(), request, CampaignStatus.RUNNING, 0, 0, now);
+            var campaign = new Campaign(id, request, CampaignStatus.RUNNING, 0, 0, now);
             store.create(campaign, targets);
-            state.create(campaign, targets);
-            return viewOf(campaign.id());
+            store.publish(List.of(CampaignEvent.created(campaign, targets.size())));
+            return viewOf(campaign);
         });
+        log.info("Campaign created: campaign={} from={} to={} devices={} busyElsewhere={} maxConcurrent={} failureThreshold={}%",
+                view.id(), request.deviceFilter().currentVersion(), request.targetVersion(), view.total(),
+                ids.size() - view.total(), request.maxConcurrent(), request.failureThresholdPercent());
+        return view;
     }
 
-    /** Applies timeouts, fills free slots, and returns the devices to nudge. */
-    public List<String> tick() {
-        return write(() -> {
+    /** Adds devices the system has not heard from yet, with the version the inventory reports. */
+    public int register(Map<String, String> versionByDevice, String source) {
+        int added = store.transaction(() -> {
             long now = clock.millis();
-            var nudges = new ArrayList<String>();
-            for (Campaign c : state.campaigns()) {
-                // Completed campaigns only hold final, TIMED_OUT or UNREACHABLE devices: no timers left.
-                if (c.status() == CampaignStatus.COMPLETED) continue;
-                String id = c.id();
-                var devices = state.devices(id);
-                boolean expired = false;
-                for (DeviceUpgrade d : devices) expired |= expire(id, d, now);
-                evaluate(id);
-                var campaign = state.campaign(id);
-                if (campaign.status() != CampaignStatus.RUNNING) continue;
+            var fresh = store.register(versionByDevice, source, now);
+            store.publish(fresh.stream()
+                    .map(id -> VersionEvent.of(id, versionByDevice.get(id), null, source, now)).toList());
+            return fresh.size();
+        });
+        if (added > 0) log.info("Devices registered: count={} source={}", added, source);
+        return added;
+    }
 
-                var counts = state.counts(id);
-                long free = campaign.request().maxConcurrent()
-                        - Arrays.stream(DeviceState.values()).filter(DeviceState::inFlight)
-                                .mapToLong(s -> counts.getOrDefault(s, 0L)).sum();
-                if (free <= 0) continue;
-                var ready = (expired ? state.devices(id) : devices).stream()
-                        .filter(d -> d.state() == PENDING && d.notBefore() <= now)
-                        // fresh devices before retries; device ID keeps the order stable
-                        .sorted(Comparator.comparingInt(DeviceUpgrade::attempts).thenComparing(DeviceUpgrade::deviceId))
-                        .limit(free)
-                        .toList();
-                for (DeviceUpgrade d : ready) {
-                    move(id, d, NOTIFIED, null, d.commandKey(), d.attempts() + 1, 0);
-                    nudges.add(d.deviceId());
-                }
+    /** Campaigns that still need ticks. */
+    public List<String> unfinishedCampaigns() {
+        return store.unfinishedCampaigns();
+    }
+
+    /** Ticks every unfinished campaign once. */
+    public List<String> tick() {
+        return unfinishedCampaigns().stream().flatMap(id -> tick(id).stream()).toList();
+    }
+
+    /**
+     * Loads the campaign from the store, applies timeouts, halts or completes it, and fills its free
+     * slots with available devices. Does nothing if another instance is working on this campaign.
+     *
+     * @return the devices to nudge
+     */
+    public List<String> tick(String id) {
+        return store.transaction(() -> {
+            var campaign = store.tryLockCampaign(id).orElse(null);
+            if (campaign == null || campaign.status() == CampaignStatus.COMPLETED) return List.<String>of();
+            long now = clock.millis();
+            expire(campaign, now);
+            campaign = evaluate(campaign);
+            if (campaign.status() != CampaignStatus.RUNNING) return List.<String>of();
+
+            var counts = store.counts(id);
+            long inFlight = Arrays.stream(DeviceState.values()).filter(DeviceState::inFlight)
+                    .mapToLong(s -> count(counts, s)).sum();
+            long free = campaign.request().maxConcurrent() - inFlight;
+            if (free <= 0 || count(counts, PENDING) == 0) return List.<String>of();
+
+            var moves = new Moves(campaign);
+            for (DeviceUpgrade d : store.lockReady(id, now, (int) Math.min(free, BATCH))) {
+                moves.add(d, NOTIFIED, null, d.commandKey(), d.attempts() + 1, 0);
             }
-            return nudges;
+            moves.apply();
+            if (!moves.after.isEmpty()) {
+                log.info("Dispatch: campaign={} notified={} inFlight={}/{} pending={}", id, moves.after.size(),
+                        inFlight + moves.after.size(), campaign.request().maxConcurrent(),
+                        count(counts, PENDING) - moves.after.size());
+            }
+            return moves.after.stream().map(DeviceUpgrade::deviceId).toList();
         });
     }
 
-    /** Returns true if the device changed state. */
-    private boolean expire(String campaignId, DeviceUpgrade d, long now) {
-        long age = now - d.stateSince();
-        switch (d.state()) {
-            // Safe to retry: a nudge has no side effect on the device.
-            case NOTIFIED -> {
-                if (age < settings.nudgeTimeout().toMillis()) return false;
-                if (d.attempts() >= settings.maxNudgeAttempts()) {
-                    move(campaignId, d, UNREACHABLE, "NO_CONTACT");
-                } else {
-                    long notBefore = now + settings.retryBackoff().toMillis() * d.attempts();
-                    move(campaignId, d, PENDING, null, d.commandKey(), d.attempts(), notBefore);
-                }
-                return true;
+    private void expire(Campaign c, long now) {
+        var moves = new Moves(c);
+        // Safe to retry: a nudge has no side effect on the device.
+        for (DeviceUpgrade d : store.lockInState(c.id(), NOTIFIED, now - settings.nudgeTimeout().toMillis(), BATCH)) {
+            if (d.attempts() >= settings.maxNudgeAttempts()) {
+                moves.add(d, UNREACHABLE, "NO_CONTACT");
+            } else {
+                long notBefore = now + settings.retryBackoff().toMillis() * d.attempts();
+                moves.add(d, PENDING, null, d.commandKey(), d.attempts(), notBefore);
             }
-            // Not safe to retry: the device may already be flashing, so never re-send Download.
-            case DOWNLOAD_SENT -> {
-                if (age < settings.ackTimeout().toMillis()) return false;
-                move(campaignId, d, UPGRADING, "ACK_MISSING");
-                return true;
-            }
-            case UPGRADING -> {
-                if (age < settings.upgradeTimeout().toMillis()) return false;
-                move(campaignId, d, TIMED_OUT, "UPGRADE_TIMEOUT");
-                return true;
-            }
-            default -> {
-                return false;
-            }
+        }
+        // Not safe to retry: the device may already be flashing, so never re-send Download.
+        for (DeviceUpgrade d : store.lockInState(c.id(), DOWNLOAD_SENT, now - settings.ackTimeout().toMillis(), BATCH)) {
+            moves.add(d, UPGRADING, "ACK_MISSING");
+        }
+        for (DeviceUpgrade d : store.lockInState(c.id(), UPGRADING, now - settings.upgradeTimeout().toMillis(), BATCH)) {
+            moves.add(d, TIMED_OUT, "UPGRADE_TIMEOUT");
+        }
+        moves.apply();
+        if (!moves.after.isEmpty()) {
+            log.info("Timeouts: campaign={} {}", c.id(), moves.after.stream()
+                    .collect(Collectors.groupingBy(DeviceUpgrade::state, TreeMap::new, Collectors.counting())));
         }
     }
 
     /**
-     * Handles an inform from a device. Uses it, in this order, as:
+     * Handles an inform from a device. Records the version it reports, then uses it, in this order, as:
      * <ol>
      *   <li>a TransferComplete, matched to the campaign by command key (duplicates are ignored);</li>
      *   <li>evidence of the outcome: the target version means SUCCEEDED, even without
      *       TransferComplete; a {@code BOOT} on another version after a Download means FAILED;</li>
      *   <li>the answer to a nudge: a NOTIFIED device in a RUNNING campaign gets a Download.</li>
      * </ol>
-     * Unknown devices get an empty command list.
+     * Devices in no campaign get an empty command list.
      *
      * @return the commands for the device: at most one Download
      */
     public InformResponse inform(String deviceId, Inform in) {
-        return write(() -> {
+        var failed = new HashSet<String>();
+        var response = store.transaction(() -> {
+            failed.clear();
             var commands = new ArrayList<Command>();
-            if (in.transferComplete() != null) transferComplete(deviceId, in.firmwareVersion(), in.transferComplete());
-
-            for (String id : campaignIds()) {
-                var d = state.device(id, deviceId);
-                if (d == null || d.state().terminal() && d.state() != TIMED_OUT && d.state() != UNREACHABLE) continue;
-                var campaign = state.campaign(id);
+            var upgrades = store.lockUpgrades(deviceId);
+            trackVersion(deviceId, in);
+            for (StoredDevice stored : upgrades) {
+                String id = stored.campaignId();
+                var d = stored.device();
+                boolean reported = in.transferComplete() != null && d.commandKey() != null
+                        && d.commandKey().equals(in.transferComplete().commandKey());
+                if (!reported && closed(d)) continue;
+                var campaign = store.campaign(id).orElseThrow();
                 var request = campaign.request();
+                var moves = new Moves(campaign);
 
-                if (request.targetVersion().equals(in.firmwareVersion())) {
+                if (reported) d = transferComplete(moves, d, in.firmwareVersion(), in.transferComplete());
+                if (closed(d)) {
+                    // Outcome already known.
+                } else if (request.targetVersion().equals(in.firmwareVersion())) {
                     // The reported version is evidence even without TransferComplete.
-                    move(id, d, SUCCEEDED, d.commandKey() == null ? "ALREADY_ON_TARGET" : "VERSION_CONFIRMED");
+                    moves.add(d, SUCCEEDED, d.commandKey() == null ? "ALREADY_ON_TARGET" : "VERSION_CONFIRMED");
                 } else if ("BOOT".equals(in.event()) && (d.state() == DOWNLOAD_SENT || d.state() == UPGRADING)) {
                     // Only BOOT counts: delayed duplicates of earlier informs still carry the old version.
-                    move(id, d, FAILED, "BOOTED_OLD_VERSION");
+                    moves.add(d, FAILED, "BOOTED_OLD_VERSION");
                 } else if (d.state() == NOTIFIED && campaign.status() == CampaignStatus.RUNNING) {
                     String key = UUID.randomUUID().toString();
-                    move(id, d, DOWNLOAD_SENT, null, key, d.attempts(), 0);
+                    moves.add(d, DOWNLOAD_SENT, null, key, d.attempts(), 0);
                     commands.add(new Command("DOWNLOAD", key, request.imageUrl(), request.targetVersion()));
                 }
-                evaluate(id);
+                moves.apply();
+                if (moves.failed()) failed.add(id);
             }
             return new InformResponse(commands);
         });
+        evaluateAll(failed);
+        return response;
     }
 
-    private void transferComplete(String deviceId, String version, TransferComplete tc) {
-        for (String id : campaignIds()) {
-            var d = state.device(id, deviceId);
-            if (d == null || d.commandKey() == null || !d.commandKey().equals(tc.commandKey())) continue;
+    /** Nothing this device sends without a matching command key can change its outcome any more. */
+    private static boolean closed(DeviceUpgrade d) {
+        return d.state() == SUCCEEDED || d.state() == FAILED;
+    }
 
-            boolean ok = tc.faultCode() == 0 && state.campaign(id).request().targetVersion().equals(version);
-            String reason = ok ? null : tc.faultCode() != 0 ? "FAULT_" + tc.faultCode() : "VERSION_MISMATCH";
-            if (d.state().canMoveTo(ok ? SUCCEEDED : FAILED)) {
-                move(id, withFault(d, tc.faultCode()), ok ? SUCCEEDED : FAILED, reason);
-            } else if (d.state() == FAILED && d.faultCode() == null && tc.faultCode() != 0) {
-                // Late report after BOOT already failed the device: keep the state, record the cause.
-                put(id, new DeviceUpgrade(d.deviceId(), FAILED, d.commandKey(), d.attempts(),
-                        d.stateSince(), 0, reason, tc.faultCode()));
-            } // anything else is a duplicate
-            evaluate(id);
+    /** @return the device as it is after the report */
+    private DeviceUpgrade transferComplete(Moves moves, DeviceUpgrade d, String version, TransferComplete tc) {
+        boolean ok = tc.faultCode() == 0 && moves.campaign.request().targetVersion().equals(version);
+        String reason = ok ? null : tc.faultCode() != 0 ? "FAULT_" + tc.faultCode() : "VERSION_MISMATCH";
+        if (d.state().canMoveTo(ok ? SUCCEEDED : FAILED)) {
+            return moves.add(withFault(d, tc.faultCode()), ok ? SUCCEEDED : FAILED, reason);
         }
+        if (d.state() == FAILED && d.faultCode() == null && tc.faultCode() != 0) {
+            // Late report after BOOT already failed the device: keep the state, record the cause.
+            store.save(moves.campaign.id(), List.of(new DeviceUpgrade(d.deviceId(), FAILED, d.commandKey(),
+                    d.attempts(), d.stateSince(), 0, reason, tc.faultCode())));
+            log.info("Late fault report: campaign={} device={} reason={}", moves.campaign.id(), d.deviceId(), reason);
+        } // anything else is a duplicate
+        return d;
+    }
+
+    private void trackVersion(String deviceId, Inform in) {
+        long now = clock.millis();
+        var known = store.seen(deviceId, now);
+        String version = in.firmwareVersion();
+        if (version == null || version.isBlank() || version.equals(known.version())) return;
+        // A delayed duplicate of an inform sent before the upgrade; a real rollback arrives as BOOT.
+        if (version.equals(known.previousVersion()) && !"BOOT".equals(in.event())
+                && now - known.changedAt() < STALE_VERSION_MS) {
+            log.debug("Stale version ignored: device={} reported={} known={}", deviceId, version, known.version());
+            return;
+        }
+        String source = in.event() == null ? "INFORM" : in.event();
+        store.saveVersion(deviceId, version, known.version(), source, now);
+        store.publish(List.of(VersionEvent.of(deviceId, version, known.version(), source, now)));
+        log.info("Device version: device={} from={} to={} source={}", deviceId, known.version(), version, source);
     }
 
     /**
@@ -200,20 +250,25 @@ public class CampaignEngine {
      * old command key, and duplicates, change nothing.
      */
     public void commandResponse(String deviceId, CommandResponse response) {
-        write(() -> {
-            for (String id : campaignIds()) {
-                var d = state.device(id, deviceId);
-                if (d == null || d.commandKey() == null || !d.commandKey().equals(response.commandKey())) continue;
+        var failed = new HashSet<String>();
+        store.transaction(() -> {
+            failed.clear();
+            for (StoredDevice stored : store.lockUpgrades(deviceId)) {
+                var d = stored.device();
+                if (d.commandKey() == null || !d.commandKey().equals(response.commandKey())) continue;
+                var moves = new Moves(store.campaign(stored.campaignId()).orElseThrow());
                 if ("ACCEPTED".equals(response.status())) {
-                    if (d.state() == DOWNLOAD_SENT) move(id, d, UPGRADING, null);
+                    if (d.state() == DOWNLOAD_SENT) moves.add(d, UPGRADING, null);
                 } else if ("REJECTED".equals(response.status()) && !"BUSY".equals(response.reason())
                         && d.state().canMoveTo(FAILED)) {
-                    move(id, d, FAILED, "REJECTED_" + response.reason());
+                    moves.add(d, FAILED, "REJECTED_" + response.reason());
                 }
-                evaluate(id);
+                moves.apply();
+                if (moves.failed()) failed.add(stored.campaignId());
             }
             return null;
         });
+        evaluateAll(failed);
     }
 
     /**
@@ -223,11 +278,7 @@ public class CampaignEngine {
      * @throws IllegalStateException if it is not RUNNING
      */
     public CampaignView pause(String id) {
-        return write(() -> {
-            require(id, CampaignStatus.RUNNING);
-            stop(id, CampaignStatus.PAUSED);
-            return viewOf(id);
-        });
+        return store.transaction(() -> viewOf(stop(require(id, CampaignStatus.RUNNING), CampaignStatus.PAUSED)));
     }
 
     /**
@@ -238,17 +289,15 @@ public class CampaignEngine {
      * @throws IllegalStateException if it is neither PAUSED nor HALTED
      */
     public CampaignView resume(String id) {
-        return write(() -> {
-            require(id, CampaignStatus.PAUSED, CampaignStatus.HALTED);
-            var c = state.campaign(id);
-            var counts = state.counts(id);
-            var next = c.status() == CampaignStatus.HALTED
-                    ? new Campaign(id, c.request(), CampaignStatus.RUNNING,
-                            (int) count(counts, SUCCEEDED), (int) failures(counts), c.createdAt())
-                    : c.withStatus(CampaignStatus.RUNNING);
-            save(next);
-            evaluate(id);
-            return viewOf(id);
+        return store.transaction(() -> {
+            var c = require(id, CampaignStatus.PAUSED, CampaignStatus.HALTED);
+            var next = c;
+            if (c.status() == CampaignStatus.HALTED) {
+                var counts = store.counts(id);
+                next = new Campaign(id, c.request(), c.status(), (int) count(counts, SUCCEEDED),
+                        (int) failures(counts), c.createdAt());
+            }
+            return viewOf(evaluate(changeStatus(next, CampaignStatus.RUNNING)));
         });
     }
 
@@ -258,60 +307,72 @@ public class CampaignEngine {
      * @throws NoSuchElementException if the campaign does not exist
      */
     public CampaignView view(String id) {
-        return read(() -> viewOf(id));
+        return viewOf(store.campaign(id).orElseThrow(() -> unknown(id)));
     }
 
-    /** Devices per state across all campaigns. */
-    public Map<DeviceState, Long> totals() {
-        return read(() -> {
-            var out = new EnumMap<DeviceState, Long>(DeviceState.class);
-            for (DeviceState s : DeviceState.values()) out.put(s, 0L);
-            for (Campaign c : state.campaigns()) state.counts(c.id()).forEach((s, n) -> out.merge(s, n, Long::sum));
-            return out;
-        });
-    }
-
-    private CampaignView viewOf(String id) {
-        var c = state.campaign(id);
-        if (c == null) throw new NoSuchElementException("Unknown campaign " + id);
-        var stored = state.counts(id);
+    private CampaignView viewOf(Campaign c) {
+        var stored = store.counts(c.id());
         var counts = new EnumMap<DeviceState, Long>(DeviceState.class);
         for (DeviceState s : DeviceState.values()) counts.put(s, count(stored, s));
-        var reasons = state.devices(id).stream()
-                .filter(d -> d.state() == FAILED || d.state() == TIMED_OUT || d.state() == UNREACHABLE)
-                .collect(Collectors.groupingBy(DeviceUpgrade::reason, TreeMap::new, Collectors.counting()));
-        long done = count(stored, SUCCEEDED) + failures(stored);
-        double rate = done == 0 ? 0 : 100.0 * failures(stored) / done;
         int total = (int) counts.values().stream().mapToLong(Long::longValue).sum();
-        return new CampaignView(id, c.status(), total, counts, rate, reasons);
+        return new CampaignView(c.id(), c.status(), total, counts, failureRate(stored), store.failureReasons(c.id()));
     }
 
-    /** Halts on the failure threshold, completes when nothing is left to do. */
-    private void evaluate(String id) {
-        var c = state.campaign(id);
-        if (c.status() == CampaignStatus.COMPLETED) return;
-        var counts = state.counts(id);
+    /** (FAILED + TIMED_OUT) / (SUCCEEDED + FAILED + TIMED_OUT), in percent; 0 without outcomes. */
+    public static double failureRate(Map<DeviceState, Long> counts) {
+        long done = count(counts, SUCCEEDED) + failures(counts);
+        return done == 0 ? 0 : 100.0 * failures(counts) / done;
+    }
+
+    /**
+     * Checks the failure threshold right after a failure, so a bad image stops without waiting for
+     * the next tick. A tick makes the same checks, so an error here is not lost and must not fail
+     * the device's request, which is already committed.
+     */
+    private void evaluateAll(Set<String> campaignIds) {
+        for (String id : campaignIds) {
+            try {
+                store.transaction(() -> store.lockCampaign(id).map(this::evaluate));
+            } catch (RuntimeException e) {
+                log.warn("Threshold check failed, left to the next tick: campaign={}", id, e);
+            }
+        }
+    }
+
+    /** Halts on the failure threshold, completes when nothing is left to do. The campaign must be locked. */
+    private Campaign evaluate(Campaign c) {
+        if (c.status() == CampaignStatus.COMPLETED) return c;
+        var counts = store.counts(c.id());
         long failed = Math.max(0, failures(counts) - c.baseFailed());
         long sample = failed + Math.max(0, count(counts, SUCCEEDED) - c.baseSucceeded());
         long open = Arrays.stream(DeviceState.values()).filter(s -> !s.terminal()).mapToLong(s -> count(counts, s)).sum();
         if (c.status() == CampaignStatus.RUNNING && sample >= settings.minSampleSize()
                 && 100.0 * failed / sample > c.request().failureThresholdPercent()) {
-            stop(id, CampaignStatus.HALTED);
-        } else if (open == 0) {
-            save(c.withStatus(CampaignStatus.COMPLETED));
+            log.warn("Failure threshold exceeded: campaign={} failed={} of={} threshold={}%", c.id(), failed, sample,
+                    c.request().failureThresholdPercent());
+            return stop(c, CampaignStatus.HALTED);
         }
+        return open == 0 ? changeStatus(c, CampaignStatus.COMPLETED) : c;
     }
 
     /** Stops new work. Nudged devices go back to PENDING; started upgrades run to their outcome. */
-    private void stop(String id, CampaignStatus status) {
-        save(state.campaign(id).withStatus(status));
-        for (DeviceUpgrade d : state.devices(id)) {
-            if (d.state() == NOTIFIED) move(id, d, PENDING, null, d.commandKey(), d.attempts() - 1, 0);
+    private Campaign stop(Campaign c, CampaignStatus status) {
+        var stopped = changeStatus(c, status);
+        var moves = new Moves(stopped);
+        for (DeviceUpgrade d : store.lockInState(c.id(), NOTIFIED, Long.MAX_VALUE, Integer.MAX_VALUE)) {
+            moves.add(d, PENDING, null, d.commandKey(), d.attempts() - 1, 0);
         }
+        moves.apply();
+        return stopped;
     }
 
-    private List<String> campaignIds() {
-        return state.campaigns().stream().map(Campaign::id).toList();
+    private Campaign changeStatus(Campaign c, CampaignStatus status) {
+        var next = c.withStatus(status);
+        store.save(next);
+        int total = (int) store.counts(c.id()).values().stream().mapToLong(Long::longValue).sum();
+        store.publish(List.of(CampaignEvent.statusChanged(next, c.status(), total, clock.millis())));
+        log.info("Campaign status: campaign={} from={} to={}", c.id(), c.status(), status);
+        return next;
     }
 
     // UNREACHABLE is excluded: those devices never received the image, so it says nothing about it.
@@ -323,12 +384,14 @@ public class CampaignEngine {
         return counts.getOrDefault(s, 0L);
     }
 
-    private void require(String id, CampaignStatus... allowed) {
-        var c = state.campaign(id);
-        if (c == null) throw new NoSuchElementException("Unknown campaign " + id);
-        if (!List.of(allowed).contains(c.status())) {
-            throw new IllegalStateException("Campaign is " + c.status());
-        }
+    private Campaign require(String id, CampaignStatus... allowed) {
+        var c = store.lockCampaign(id).orElseThrow(() -> unknown(id));
+        if (!List.of(allowed).contains(c.status())) throw new IllegalStateException("Campaign is " + c.status());
+        return c;
+    }
+
+    private static NoSuchElementException unknown(String id) {
+        return new NoSuchElementException("Unknown campaign " + id);
     }
 
     private static DeviceUpgrade withFault(DeviceUpgrade d, int faultCode) {
@@ -336,58 +399,44 @@ public class CampaignEngine {
                 d.stateSince(), d.notBefore(), d.reason(), faultCode);
     }
 
-    private void move(String campaignId, DeviceUpgrade d, DeviceState to, String reason) {
-        move(campaignId, d, to, reason, d.commandKey(), d.attempts(), 0);
-    }
+    /** State changes of one campaign's devices, written together with their events. */
+    private class Moves {
+        final Campaign campaign;
+        final List<DeviceUpgrade> after = new ArrayList<>();
+        private final List<DeviceEvent> events = new ArrayList<>();
 
-    private void move(String campaignId, DeviceUpgrade d, DeviceState to, String reason,
-                      String commandKey, int attempts, long notBefore) {
-        if (!d.state().canMoveTo(to)) throw new IllegalStateException(d.state() + " -> " + to);
-        put(campaignId, new DeviceUpgrade(d.deviceId(), to, commandKey, attempts,
-                clock.millis(), notBefore, reason, d.faultCode()));
-    }
+        Moves(Campaign campaign) {
+            this.campaign = campaign;
+        }
 
-    // Store first, so the live state never runs ahead of the database.
-    private void put(String campaignId, DeviceUpgrade d) {
-        store.save(campaignId, d);
-        state.put(campaignId, d);
-    }
+        DeviceUpgrade add(DeviceUpgrade d, DeviceState to, String reason) {
+            return add(d, to, reason, d.commandKey(), d.attempts(), 0);
+        }
 
-    private void save(Campaign c) {
-        store.save(c);
-        state.put(c);
-    }
+        DeviceUpgrade add(DeviceUpgrade d, DeviceState to, String reason, String commandKey, int attempts, long notBefore) {
+            if (!d.state().canMoveTo(to)) throw new IllegalStateException(d.state() + " -> " + to);
+            var next = new DeviceUpgrade(d.deviceId(), to, commandKey, attempts, clock.millis(), notBefore, reason,
+                    d.faultCode());
+            after.add(next);
+            events.add(DeviceEvent.of(campaign, d, next));
+            return next;
+        }
 
-    /**
-     * Runs a write under the lock. The live state is marked dirty for the duration: if this process
-     * dies between a store write and the matching live-state write, the next operation sees the
-     * mark and reloads the live state from the store.
-     */
-    private <T> T write(Supplier<T> operation) {
-        return lock.run(() -> {
-            ensureLoaded();
-            state.markDirty();
-            T result;
-            try {
-                result = operation.get();
-            } catch (IllegalArgumentException | IllegalStateException | NoSuchElementException e) {
-                // Rule violations are thrown before or between complete writes: both copies still agree.
-                state.markClean();
-                throw e;
+        boolean failed() {
+            return after.stream().anyMatch(d -> d.state() == FAILED);
+        }
+
+        /** Writes the changes. Devices that are done with the campaign become free for others. */
+        void apply() {
+            if (after.isEmpty()) return;
+            store.save(campaign.id(), after);
+            var done = after.stream().filter(d -> d.state().terminal()).map(DeviceUpgrade::deviceId).toList();
+            if (!done.isEmpty()) store.release(campaign.id(), done);
+            store.publish(events);
+            for (DeviceEvent e : events) {
+                log.info("Device state: campaign={} device={} from={} to={} reason={} attempts={} afterMs={}",
+                        e.campaignId(), e.deviceId(), e.fromState(), e.toState(), e.reason(), e.attempts(), e.durationMs());
             }
-            state.markClean();
-            return result;
-        });
-    }
-
-    private <T> T read(Supplier<T> operation) {
-        return lock.run(() -> {
-            ensureLoaded();
-            return operation.get();
-        });
-    }
-
-    private void ensureLoaded() {
-        if (!state.isClean()) state.reload(store.campaigns(), store.devices());
+        }
     }
 }

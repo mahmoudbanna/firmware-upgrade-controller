@@ -1,36 +1,76 @@
 server:
   port: 8080
+  shutdown: graceful
 
 spring:
+  application:
+    name: ${FWC_ROLE:fwc}             # shown in every log line: api, scheduler, or fwc for both in one process
   datasource:
     url: ${DATABASE_URL:jdbc:mysql://localhost:3306/fwc?rewriteBatchedStatements=true}
     username: ${DATABASE_USER:fwc}
     password: ${DATABASE_PASSWORD:fwc}
-  data:
-    redis:
-      host: ${REDIS_HOST:localhost}
-      port: ${REDIS_PORT:6379}
-  jpa:
-    open-in-view: false
-    hibernate:
-      ddl-auto: update      # creates missing tables, keeps data; use Flyway/Liquibase for real migrations
-    properties:
-      hibernate:
-        jdbc.batch_size: 100  # campaign creation inserts one row per device
-        order_inserts: true
+    hikari:
+      maximum-pool-size: ${DATABASE_POOL_SIZE:15}
+      transaction-isolation: TRANSACTION_READ_COMMITTED
+  flyway:
+    baseline-on-migrate: true         # databases Hibernate created have tables but no Flyway history
+    baseline-version: 0
+  task:
+    scheduling:
+      pool:
+        size: 6                       # one slow job must not hold up the ticks
+  kafka:
+    bootstrap-servers: ${KAFKA_SERVERS:localhost:9094}
+    producer:
+      acks: all
+      compression-type: lz4
+      properties:
+        enable.idempotence: true
+        linger.ms: 5
+        max.block.ms: 5000
+        request.timeout.ms: 5000
+        delivery.timeout.ms: 10000
+    consumer:
+      auto-offset-reset: earliest
+      properties:
+        metadata.max.age.ms: 10000    # notice topics created after the consumer started
+    listener:
+      missing-topics-fatal: false
 
 fwc:
+  api-enabled: ${API_ENABLED:true}              # REST endpoints and live stream
+  scheduler-enabled: ${SCHEDULER_ENABLED:true}  # ticks, outbox relay, inventory sync, Pinot setup
   simulator-url: ${SIMULATOR_URL:http://localhost:9000}
   tick-interval: PT1S       # ISO-8601: @Scheduled on Spring 6.1 rejects "1s"
+  scheduler-threads: 4      # campaigns ticked at the same time by one instance
+  outbox-interval: PT0.2S   # added delay before an event reaches Kafka
+  inventory-interval: PT60S
+  metrics-interval: PT2S
   nudge-timeout: 30s        # simulator answers a nudge within 3s
   max-nudge-attempts: 3
   retry-backoff: 30s        # multiplied by the attempt number
   ack-timeout: 30s
   upgrade-timeout: 10m      # download 20s + reboot 240s, and longer than one 300s periodic inform
-  min-sample-size: 100       # early outcomes skew to fast failures (rejects); keep >= half a wave
+  min-sample-size: 100      # early outcomes skew to fast failures (rejects); keep >= half a wave
+  kafka:
+    partitions: 3
+    replication-factor: 1
+  pinot:
+    broker-url: ${PINOT_BROKER_URL:http://localhost:8099}
+    controller-url: ${PINOT_CONTROLLER_URL:http://localhost:9001}
+    kafka-servers: ${PINOT_KAFKA_SERVERS:kafka:9092}   # Kafka as Pinot reaches it
+    replication: 1
 
 management:
   endpoints:
     web:
       exposure:
         include: health,metrics,prometheus
+
+logging:
+  pattern:
+    console: "%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} %5p [${spring.application.name}@${HOSTNAME:local}] [%t] %logger{0} : %m%n%wEx"
+  level:
+    com.example.fwc: ${LOG_LEVEL:INFO}  # DEBUG adds one line per device callback
+    org.apache.kafka: WARN
+    org.springframework.kafka.support.LoggingProducerListener: "OFF"  # one error per message; OutboxRelay logs an outage once

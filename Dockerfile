@@ -1,6 +1,8 @@
 FROM maven:3.9-eclipse-temurin-21 AS build
 WORKDIR /src
+# Dependencies in their own layer: downloaded again only when pom.xml changes.
 COPY pom.xml .
+RUN mvn -q -B dependency:go-offline
 COPY src src
 RUN mvn -q -B package
 

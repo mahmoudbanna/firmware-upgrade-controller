@@ -1,15 +1,24 @@
 # Running across 5-15 million devices
 
-**Load.** At a 300s inform interval, 15M devices send 50k informs/s. Lengthen and jitter the interval,
-and answer devices with no pending work from a cache without touching the database.
+What the current design already gives: stateless API instances, row locks per device instead of one
+global lock, events through Kafka keyed by device, and analytics that never touch MySQL.
 
-**State.** Move to a partitioned store (PostgreSQL sharded by deviceId, or DynamoDB). Replace the
-single lock with conditional writes (`UPDATE ... WHERE device_id=? AND version=?`), so any stateless
-instance can take any callback.
+**Load.** At a 300s inform interval, 15M devices send 50k informs/s, and each one writes the
+device's last-seen time. Lengthen and jitter the interval, write last-seen at most every few
+minutes, and answer devices with no pending work from a cache without touching the database.
 
-**Scheduling.** Publish callbacks to Kafka/Kinesis keyed by deviceId. Partition owners run timeouts
-from an indexed `next_action_at` column instead of scanning. Allocate concurrency as per-partition
-quotas, with limits per region and image server.
+**State.** Shard MySQL by device ID, or move device state to a partitioned store such as DynamoDB.
+Claims and state changes concern one device, so they stay on one shard.
+
+**Scheduling.** Split a campaign's concurrency into quotas per shard, so shards are ticked in
+parallel. Keep counters per state instead of counting rows on every tick. Limit concurrency per
+region and image server too.
+
+**Outbox.** One relay moves up to 1000 events per batch. Run one relay per shard, or read the
+MySQL binlog with Debezium instead of polling.
+
+**Kafka and Pinot.** Replicate both, raise the partition count, and run Pinot's controller, broker
+and server separately, with segments in object storage.
 
 **Nudge.** An HTTP call per device depends on reachability through NAT and firewalls. Prefer a
 persistent device-initiated channel (MQTT, or USP/TR-369 with its message transports), keeping
@@ -17,7 +26,3 @@ periodic inform as the fallback. This needs device firmware support, so keep the
 
 **Rollout.** Canary, then waves by model and region, with a failure threshold per cohort over a
 sliding window.
-
-**Reporting.** Keep counters updated from state-change events rather than counting rows. Send the
-event history to object storage for after-campaign analysis (Athena or similar), keep per-device
-current state queryable, and alert on halt, stuck states and callback lag.

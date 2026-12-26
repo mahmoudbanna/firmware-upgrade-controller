@@ -12,28 +12,50 @@ services:
     depends_on:
       controller:
         condition: service_healthy
+  # API instances: operator API, device callbacks, live stream. Stateless; add as many as needed.
   controller:
     build: .
+    image: ${COMPOSE_PROJECT_NAME:-fw-campaign-controller}-controller
     deploy:
       replicas: ${CONTROLLER_REPLICAS:-2}
-    environment:
+    environment: &app
+      FWC_ROLE: api
+      API_ENABLED: "true"
+      SCHEDULER_ENABLED: "false"
       SIMULATOR_URL: http://simulator:9000
       DATABASE_URL: jdbc:mysql://mysql:3306/fwc?rewriteBatchedStatements=true
       DATABASE_USER: fwc
       DATABASE_PASSWORD: fwc
-      REDIS_HOST: redis
+      KAFKA_SERVERS: kafka:9092
+      PINOT_BROKER_URL: http://pinot:8099
+      PINOT_CONTROLLER_URL: http://pinot:9000
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
     restart: unless-stopped
-    healthcheck:
+    healthcheck: &app-health
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8080 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
       interval: 5s
       timeout: 3s
-      retries: 20
+      retries: 40
       start_period: 10s
-    depends_on:
+    depends_on: &app-needs
       mysql:
         condition: service_healthy
-      redis:
+      kafka:
         condition: service_healthy
+  # Same image, other role: runs the campaigns, relays events to Kafka, sets up the Pinot tables.
+  scheduler:
+    image: ${COMPOSE_PROJECT_NAME:-fw-campaign-controller}-controller
+    pull_policy: never      # built by the controller service above
+    deploy:
+      replicas: ${SCHEDULER_REPLICAS:-1}
+    environment:
+      <<: *app
+      FWC_ROLE: scheduler
+      API_ENABLED: "false"
+      SCHEDULER_ENABLED: "true"
+    restart: unless-stopped
+    healthcheck: *app-health
+    depends_on: *app-needs
   # Durable store: the source of truth.
   mysql:
     image: mysql:8.4.13
@@ -49,18 +71,65 @@ services:
       interval: 3s
       timeout: 3s
       retries: 40
-  # Live state and lock shared by the controller replicas. No volume: rebuilt from MySQL if lost.
-  redis:
-    image: redis:8.12.2
-    ports: ["${REDIS_PORT:-6379}:6379"]
+  # Event log between the controller, the scheduler, Pinot and the live stream.
+  kafka:
+    image: apache/kafka:4.3.2
+    ports: ["${KAFKA_PORT:-9094}:9094"]      # for clients on the host; containers use kafka:9092
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,HOST://:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,HOST://localhost:${KAFKA_PORT:-9094}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: 3
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"   # the application creates them, with partitions
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms128m -Xmx256m
+    volumes: ["kafka-data:/var/lib/kafka/data"]
+    restart: unless-stopped
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/9092"]
       interval: 3s
       timeout: 3s
-      retries: 20
+      retries: 40
+  # Pinot's cluster metadata.
+  zookeeper:
+    image: zookeeper:3.9.7
+    environment:
+      JVMFLAGS: -Xms32m -Xmx96m
+      ZOO_ADMINSERVER_ENABLED: "false"
+    volumes: ["zookeeper-data:/data", "zookeeper-log:/datalog"]
+    restart: unless-stopped
+  # Real-time analytics over the Kafka topics. Controller, broker and server share one small JVM
+  # here; in production run them as separate, replicated services.
+  pinot:
+    image: apachepinot/pinot:1.6.0
+    command: >-
+      StartServiceManager -zkAddress zookeeper:2181 -clusterName fwc -port -1
+      -bootstrapConfigPaths /config/controller.conf /config/broker.conf /config/server.conf
+    ports: ["${PINOT_PORT:-9001}:9000", "${PINOT_BROKER_PORT:-8099}:8099"]   # query console, SQL
+    environment:
+      JAVA_OPTS: ${PINOT_JAVA_OPTS:--Xms256m -Xmx640m -XX:MaxDirectMemorySize=256m -XX:+UseG1GC -Dlog4j2.configurationFile=/opt/pinot/conf/log4j2.xml}
+    volumes:
+      - ./pinot:/config:ro
+      - pinot-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "bash", "-c", "curl -sf localhost:9000/health && curl -sf localhost:8099/health && curl -sf localhost:8097/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+    depends_on: [zookeeper, kafka]
   simulator:
     build: ./simulator
-    ports: ["9000:9000"]
+    ports: ["${SIMULATOR_PORT:-9000}:9000"]
     environment:
       CONTROLLER_URL: http://api:8080
       DEVICE_COUNT: 1000
@@ -72,11 +141,26 @@ services:
     depends_on:
       api:
         condition: service_healthy
+  # Web UI. Serves the page and proxies /api to the load balancer.
+  frontend:
+    build: ./frontend
+    ports: ["${FRONTEND_PORT:-3000}:80"]
+    environment:
+      GRAFANA_PORT: ${GRAFANA_PORT:-80}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/config.json"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      api:
+        condition: service_healthy
   prometheus:
     image: prom/prometheus:v3.17.0
-    ports: ["9090:9090"]
+    ports: ["${PROMETHEUS_PORT:-9090}:9090"]
     volumes: ["./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
-    depends_on: [controller]
+    depends_on: [controller, scheduler]
   grafana:
     image: grafana/grafana:13.4.0
     ports: ["${GRAFANA_PORT:-80}:3000"]
@@ -90,3 +174,7 @@ services:
     depends_on: [prometheus]
 volumes:
   mysql-data:
+  kafka-data:
+  zookeeper-data:
+  zookeeper-log:
+  pinot-data:

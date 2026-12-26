@@ -1,12 +1,14 @@
 package com.example.fwc;
 
-import com.example.fwc.web.FwcProperties;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.scheduling.annotation.EnableScheduling;
 
-/** In the root package so component, entity and repository scanning cover web and persistence. */
+/**
+ * One program, two roles: API instances ({@code fwc.api-enabled}) and scheduler instances
+ * ({@code fwc.scheduler-enabled}). With both on, the default, one process does everything.
+ */
 @SpringBootApplication
 @EnableScheduling
 @EnableConfigurationProperties(FwcProperties.class)

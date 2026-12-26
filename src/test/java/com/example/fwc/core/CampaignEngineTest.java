@@ -1,7 +1,9 @@
 package com.example.fwc.core;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.example.fwc.core.Event.*;
 import com.example.fwc.core.Model.*;
 import java.time.*;
 import java.util.List;
@@ -88,5 +90,88 @@ class CampaignEngineTest {
         }
         assertEquals(Model.CampaignStatus.HALTED, engine.view(id).status());
         assertEquals(1, count(id, DeviceState.PENDING));
+    }
+
+    @Test
+    void campaignsRunTogetherButNeverShareADevice() {
+        var first = start("a", "b");
+        var second = start("b", "c");
+        assertEquals(2, engine.view(first).total());
+        assertEquals(1, engine.view(second).total());
+        assertEquals(List.of("a", "b", "c"), engine.tick());
+        assertThrows(IllegalArgumentException.class, () -> start("a", "b", "c"));
+    }
+
+    @Test
+    void finishedDeviceIsFreeForTheNextCampaign() {
+        var first = start("a", "b");
+        engine.tick();
+        engine.inform("a", inform("2.0.0", "PERIODIC", null));
+        var second = start("a", "b");
+        assertEquals(1, engine.view(second).total());
+        assertEquals(Model.CampaignStatus.RUNNING, engine.view(first).status());
+    }
+
+    @Test
+    void neverExceedsMaxConcurrentAndRefillsFreedSlots() {
+        var request = new CampaignRequest("2.0.0", "http://img", new DeviceFilter("1.0.0"), 2, 100);
+        var id = engine.create(request, List.of("a", "b", "c", "d")).id();
+        assertEquals(List.of("a", "b"), engine.tick());
+        assertEquals(List.of(), engine.tick());
+        engine.inform("a", inform("2.0.0", "BOOT", null));
+        assertEquals(List.of("c"), engine.tick());
+        assertEquals(2, count(id, DeviceState.NOTIFIED));
+    }
+
+    @Test
+    void pauseReturnsNudgedDevicesAndResumeDispatchesThemAgain() {
+        var id = start("a");
+        engine.tick();
+        assertEquals(1, engine.pause(id).counts().get(DeviceState.PENDING));
+        assertEquals(List.of(), engine.tick());
+        assertEquals(List.of(), engine.inform("a", inform("1.0.0", "PERIODIC", null)).commands());
+        engine.resume(id);
+        assertEquals(List.of("a"), engine.tick());
+        assertThrows(IllegalStateException.class, () -> engine.resume(id));
+    }
+
+    @Test
+    void completesOnTheTickAfterTheLastOutcome() {
+        var id = start("a");
+        engine.tick();
+        engine.inform("a", inform("2.0.0", "BOOT", null));
+        engine.tick();
+        assertEquals(Model.CampaignStatus.COMPLETED, engine.view(id).status());
+        assertEquals(List.of(), engine.unfinishedCampaigns());
+    }
+
+    @Test
+    void tracksVersionsAndIgnoresDelayedDuplicates() {
+        start("a");
+        engine.tick();
+        var before = inform("1.0.0", "CONNECTION_REQUEST", null);
+        engine.inform("a", before);
+        engine.inform("a", inform("2.0.0", "BOOT", null));
+        engine.inform("a", before); // duplicate of the inform sent before the upgrade
+        assertEquals("2.0.0", store.versions.get("a").version());
+        engine.inform("a", inform("1.0.0", "BOOT", null)); // a real rollback
+        assertEquals("1.0.0", store.versions.get("a").version());
+        engine.inform("new", inform("9.9.9", "PERIODIC", null)); // not in any campaign
+        assertEquals("9.9.9", store.versions.get("new").version());
+    }
+
+    @Test
+    void publishesTheCampaignAndEveryStateChange() {
+        var id = start("a");
+        engine.tick();
+        var key = download("a");
+        engine.commandResponse("a", new CommandResponse(key, "ACCEPTED", null));
+        engine.inform("a", inform("2.0.0", "TRANSFER_COMPLETE", new TransferComplete(key, 0, 1, 2)));
+        engine.tick();
+        assertEquals(List.of(DeviceState.NOTIFIED, DeviceState.DOWNLOAD_SENT, DeviceState.UPGRADING, DeviceState.SUCCEEDED),
+                store.events.stream().filter(DeviceEvent.class::isInstance).map(e -> ((DeviceEvent) e).toState()).toList());
+        assertEquals(List.of(Model.CampaignStatus.RUNNING, Model.CampaignStatus.COMPLETED),
+                store.events.stream().filter(CampaignEvent.class::isInstance).map(e -> ((CampaignEvent) e).status()).toList());
+        assertEquals(id, store.events.get(1).key());
     }
 }

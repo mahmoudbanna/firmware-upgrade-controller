@@ -4,6 +4,7 @@ import com.example.fwc.core.CampaignEngine;
 import com.example.fwc.core.Model.CommandResponse;
 import com.example.fwc.core.Model.Inform;
 import com.example.fwc.core.Model.InformResponse;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -11,6 +12,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 /** Device callbacks. Both are safe to repeat: duplicates do not change state. */
+@ConditionalOnProperty("fwc.api-enabled")
 @RestController
 @RequestMapping("/devices/{deviceId}")
 class DeviceController {

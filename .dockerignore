@@ -1,5 +1,4 @@
-target/
-data/
-**/__pycache__/
-.DS_Store
-*.md
+# The controller image needs only pom.xml and src.
+*
+!pom.xml
+!src

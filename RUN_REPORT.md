@@ -1,4 +1,43 @@
-# Run report
+# Run report: Kafka, Pinot and row locks
+
+**How it was run:** the full stack in Docker (2 CPUs, 4 GB) on 2026-12-26 with **2 API instances
+and 2 schedulers**, 1000 simulated devices, seed 42, and shortened timings: periodic inform 60s,
+download <= 5s, reboot <= 30s; nudge timeout 10s, ack 15s, upgrade 90s.
+
+Campaign A (1.0.0 to 2.0.0, 1000 devices, maxConcurrent 250) and campaign B (2.0.0 to 3.0.0, over
+the 16 devices A had finished by then) overlapped. Faults injected: API instance 1 killed for about
+10s, scheduler 1 killed for about 6s, Kafka stopped for about 15s.
+
+| Check | Result |
+|---|---|
+| Campaign A | completed in about 200s: 846 succeeded, 104 failed, 2 timed out, 48 unreachable |
+| Campaign B | 14 succeeded, 2 timed out |
+| Failure reasons in A vs simulator ground truth | exact: 45 fault 9010, 36 rejected, 23 booted old version, 48 offline |
+| Tracked versions vs simulator | exact: 832 on 2.0.0, 154 on 1.0.0, 14 on 3.0.0 |
+| Devices in flight in A, polled every second | peak 250, never above |
+| Devices in two campaigns at the same moment | 0, of 16 that were in both campaigns |
+| Devices sent two Downloads in one campaign | 0 |
+| Kafka outage | upgrades continued; every event arrived afterwards, 4151 in Pinot, none missing or repeated |
+| Last state of all 1016 device upgrades, MySQL vs Pinot | identical |
+
+Other checks: a campaign over devices that always fail halted at 99 failures of 100; with Pinot
+stopped, only the charts were unavailable; a database from the previous version, with a campaign in
+progress, was migrated and the campaign continued. Device callbacks: about 510-540 per second at
+p50 30 ms with 24 parallel clients on this machine, which also ran everything else.
+
+## Surprises
+
+- The first run retried 25 transactions after deadlocks: the timeout scan locked index entries before
+  rows, callbacks the other way round. Candidates are now selected without locks and then locked by
+  primary key. The next run, with two campaigns, had none.
+- After a replica died, nginx waited on its address until the request timed out. It now gives up
+  connecting after 1s and retries a failed replica after 2s.
+
+---
+
+# Earlier run: Redis and one global lock (version 7a2706e)
+
+Kept for comparison; the design it describes has been replaced.
 
 **How it was run:** the full stack in Docker on 2026-12-18: nginx in front of **2 controller
 replicas**, MySQL as the store, Redis for the shared live state and lock, and the provided simulator.
